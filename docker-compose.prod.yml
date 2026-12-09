@@ -1,0 +1,52 @@
+# Production-style stack: Postgres + pgvector and the ContextCode container.
+#   cp .env.production.example .env.production   # then fill in the secrets
+#   docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build
+# Put a TLS-terminating reverse proxy (Caddy, nginx, a cloud load balancer) in front of port 4000:
+# session cookies are `Secure` in production and require HTTPS (localhost is the only exception).
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-contextcode}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-contextcode}
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+      - ./docker/init-prod.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-contextcode} -d ${POSTGRES_DB:-contextcode}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build: .
+    image: contextcode:latest
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${APP_PORT:-4000}:4000"
+    environment:
+      NODE_ENV: production
+      PORT: 4000
+      DATABASE_URL: postgresql://${POSTGRES_USER:-contextcode}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-contextcode}
+      # The public HTTPS origin; the SPA and the API share it.
+      CLIENT_URL: ${PUBLIC_URL:?Set PUBLIC_URL}
+      SERVER_URL: ${PUBLIC_URL}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-7d}
+      TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:?Set TOKEN_ENCRYPTION_KEY}
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_CHAT_MODEL: ${GEMINI_CHAT_MODEL:-gemini-3.8-flash}
+      GEMINI_EMBEDDING_MODEL: ${GEMINI_EMBEDDING_MODEL:-gemini-embedding-2}
+      AI_PRICING: ${AI_PRICING:-}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+
+volumes:
+  dbdata:

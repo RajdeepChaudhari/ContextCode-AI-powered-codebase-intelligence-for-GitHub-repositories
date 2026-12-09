@@ -1,0 +1,283 @@
+// ContextCode data model.
+// Vector column + HNSW index are created in raw SQL inside the migration
+// (Prisma has no native pgvector type), see migrations/*_init/migration.sql.
+
+generator client {
+  provider = "prisma-client-js"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum RepositoryStatus {
+  PENDING
+  QUEUED
+  INDEXING
+  READY
+  FAILED
+}
+
+enum JobStatus {
+  QUEUED
+  RUNNING
+  COMPLETED
+  FAILED
+}
+
+enum JobMode {
+  FULL
+  INCREMENTAL
+}
+
+enum MessageRole {
+  USER
+  ASSISTANT
+}
+
+enum AiUsageKind {
+  EMBEDDING
+  GENERATION
+}
+
+enum MessageStatus {
+  COMPLETE
+  // Client disconnected mid-stream; content is the partial answer.
+  INCOMPLETE
+  // Generation failed; content is the partial answer (may be empty), error in metadata.
+  ERROR
+}
+
+model User {
+  id             String          @id @default(cuid())
+  email          String          @unique
+  name           String
+  passwordHash   String
+  // JWTs issued before this instant are rejected (password change / "sign out everywhere").
+  tokensValidAfter DateTime?
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+  githubAccounts GitHubAccount[]
+  repositories   Repository[]
+  conversations  Conversation[]
+  aiUsage        AiUsageEvent[]
+}
+
+model GitHubAccount {
+  id             String       @id @default(cuid())
+  userId         String
+  githubUserId   BigInt
+  login          String
+  avatarUrl      String?
+  // AES-256-GCM ciphertext (iv:tag:data, base64). Never returned to clients.
+  accessTokenEnc String
+  scopes         String       @default("")
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  repositories   Repository[]
+
+  @@unique([userId, githubUserId])
+  @@index([userId])
+}
+
+model Repository {
+  id                String           @id @default(cuid())
+  userId            String
+  githubAccountId   String?
+  githubRepoId      BigInt
+  owner             String
+  name              String
+  fullName          String
+  description       String?
+  defaultBranch     String
+  language          String?
+  isPrivate         Boolean          @default(false)
+  htmlUrl           String
+  sizeKb            Int              @default(0)
+  status            RepositoryStatus @default(PENDING)
+  statusMessage     String?
+  lastCommitSha     String?
+  lastCommitMessage String?
+  lastCommitAuthor  String?
+  lastCommitDate    DateTime?
+  lastIndexedAt     DateTime?
+  // Snapshot that is currently READY: branch + model used for its vectors.
+  indexedBranch     String?
+  embeddingModel    String?
+  fileCount         Int              @default(0)
+  chunkCount        Int              @default(0)
+  summary           Json?
+  summaryUpdatedAt  DateTime?
+  // A sync was requested (webhook push / manual) while a job was running: the queue
+  // starts another incremental run as soon as the current one finishes.
+  syncRequested     Boolean          @default(false)
+  lastWebhookAt     DateTime?
+  lastAccessedAt    DateTime?
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+  user              User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  githubAccount     GitHubAccount?   @relation(fields: [githubAccountId], references: [id], onDelete: SetNull)
+  files             RepositoryFile[]
+  chunks            CodeChunk[]
+  conversations     Conversation[]
+  indexingJobs      IndexingJob[]
+  aiUsage           AiUsageEvent[]
+
+  @@unique([userId, githubRepoId])
+  @@index([userId, lastAccessedAt])
+}
+
+model RepositoryFile {
+  id           String      @id @default(cuid())
+  repositoryId String
+  path         String
+  language     String
+  sizeBytes    Int
+  lineCount    Int
+  blobSha      String
+  commitSha    String
+  // embeddingModel:dims:chunkerVersion. A file is reused on re-index only if
+  // its blobSha AND signature match, so model/chunker changes force re-embedding.
+  indexSignature String
+  // Content exactly as indexed (secrets redacted), so the explorer shows what the AI saw.
+  content      String
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+  repository   Repository  @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  chunks       CodeChunk[]
+
+  @@unique([repositoryId, path])
+}
+
+model CodeChunk {
+  id           String                       @id @default(cuid())
+  repositoryId String
+  fileId       String
+  filePath     String
+  content      String
+  startLine    Int
+  endLine      Int
+  language     String
+  symbol       String?
+  commitSha    String
+  branch       String
+  embedding    Unsupported("vector(768)")?
+  createdAt    DateTime                     @default(now())
+  repository   Repository                   @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  file         RepositoryFile               @relation(fields: [fileId], references: [id], onDelete: Cascade)
+
+  @@index([repositoryId])
+  @@index([fileId])
+  // Retrieval filter: one repository snapshot.
+  @@index([repositoryId, commitSha])
+}
+
+model Conversation {
+  id           String     @id @default(cuid())
+  userId       String
+  repositoryId String
+  title        String     @default("New conversation")
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+  user         User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  repository   Repository @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  messages     Message[]
+
+  @@index([repositoryId, userId, updatedAt])
+}
+
+model Message {
+  id             String       @id @default(cuid())
+  conversationId String
+  role           MessageRole
+  status         MessageStatus @default(COMPLETE)
+  content        String
+  // Snapshot the answer was grounded in (assistant messages). Citations from an older
+  // snapshot are flagged as stale once the repository is re-indexed.
+  commitSha      String?
+  // Built server-side from retrieved chunks only:
+  // [{ id, repository, filePath, startLine, endLine, excerpt, commitSha, fileId, chunkId, ... }]
+  citations      Json?
+  // { model, embeddingModel, latencyMs, retrieval: {...}, finishReason, usage, error }
+  metadata       Json?
+  createdAt      DateTime     @default(now())
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+}
+
+model IndexingJob {
+  id             String     @id @default(cuid())
+  repositoryId   String
+  status         JobStatus  @default(QUEUED)
+  mode           JobMode    @default(FULL)
+  // manual | webhook | sync (follow-up run after a push arrived mid-job)
+  trigger        String     @default("manual")
+  phase          String     @default("queued")
+  commitSha      String?
+  branch         String?
+  // Files selected for indexing (after filters/limits).
+  totalFiles     Int        @default(0)
+  // Done so far (embedded + reused).
+  processedFiles Int        @default(0)
+  // Reused unchanged from the previous snapshot (no fetch, no embedding).
+  reusedFiles    Int        @default(0)
+  // Tree entries excluded by filters; breakdown in skipReasons.
+  skippedFiles   Int        @default(0)
+  skipReasons    Json?
+  totalChunks    Int        @default(0)
+  attempts       Int        @default(0)
+  // Set when a recoverable failure is waiting for an automatic retry.
+  nextRetryAt    DateTime?
+  error          String?
+  startedAt      DateTime?
+  finishedAt     DateTime?
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+  repository     Repository @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+
+  @@index([repositoryId, createdAt])
+  @@index([status])
+}
+
+/// One row per GitHub webhook delivery id: makes redelivered webhooks idempotent.
+model WebhookDelivery {
+  id           String   @id @default(cuid())
+  deliveryId   String   @unique
+  event        String
+  githubRepoId BigInt?
+  ref          String?
+  afterSha     String?
+  // processed | ignored
+  outcome      String
+  detail       String?
+  receivedAt   DateTime @default(now())
+
+  @@index([githubRepoId, receivedAt])
+}
+
+/// AI API usage, recorded after each successful (or partially successful) provider call.
+model AiUsageEvent {
+  id               String      @id @default(cuid())
+  userId           String
+  repositoryId     String?
+  kind             AiUsageKind
+  // index | query | chat
+  operation        String
+  model            String
+  requests         Int         @default(1)
+  inputTokens      Int         @default(0)
+  outputTokens     Int         @default(0)
+  // Embedding APIs report no token counts on the Gemini Developer API: tokens are then
+  // estimated from characters (≈4 chars/token) and flagged.
+  tokensEstimated  Boolean     @default(false)
+  // Null when no price is configured for the model (AI_PRICING).
+  estimatedCostUsd Float?
+  createdAt        DateTime    @default(now())
+  user             User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  repository       Repository? @relation(fields: [repositoryId], references: [id], onDelete: SetNull)
+
+  @@index([userId, createdAt])
+}

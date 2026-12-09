@@ -1,0 +1,13 @@
+{
+  "name": "contextcode",
+  "private": true,
+  "description": "AI-powered codebase intelligence platform",
+  "scripts": {
+    "db:up": "docker compose up -d postgres",
+    "db:down": "docker compose down",
+    "install:all": "npm install --prefix server && npm install --prefix client",
+    "dev:server": "npm run dev --prefix server",
+    "dev:client": "npm run dev --prefix client",
+    "test": "npm test --prefix server && npm test --prefix client"
+  }
+}
